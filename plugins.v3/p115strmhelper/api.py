@@ -7,12 +7,14 @@ from typing import Any, Dict, Optional
 from pathlib import Path
 from threading import Thread
 from urllib.parse import quote, unquote
+from uuid import uuid4
+from weakref import finalize
 
 from p115center import P115Center
 from qrcode import make as qr_make
 from orjson import dumps, loads
 from p115client import P115Client, check_response
-from p115client.const import APP_TO_SSOENT
+from p115client.const import APP_TO_SSOENT, ID_TO_DIRNODE_CACHE
 from p115client.exception import P115DataError
 from p115client.tool.attr import normalize_attr
 from p115client.tool.fs_files import fs_files_iter
@@ -28,6 +30,8 @@ from .core.aliyunpan import AliyunPanLogin
 from .core.p115 import get_pid_by_path, get_pickcode_by_path
 from .helper.life.test import MonitorLifeTest
 from .helper.strm import ApiSyncStrmHelper
+from .helper.strm.transfer import TransferStrmHelper
+from .db_manager.transfer_postprocess import TransferPostprocessStore
 from .helper.backup import backup_helper
 from .schemas.offline import (
     OfflineTasksPayload,
@@ -46,9 +50,7 @@ from .schemas.u115 import (
     CheckQRCodeData,
     CheckQRCodeParams,
     GetQRCodeParams,
-    UserInfo,
     UserStorageStatusResponse,
-    StorageInfo,
 )
 from .schemas.plugin import (
     CheckLifeEventStatusPayload,
@@ -81,6 +83,7 @@ from .schemas.strm_api import (
     StrmApiPayloadByPathData,
     StrmApiPayloadRemoveData,
     ManualTransferPayload,
+    TransferPostprocessRetryPayload,
 )
 from .schemas.sync_del_history import DeleteSyncDelHistoryPayload
 from .schemas.strm_exec_history import DeleteStrmSyncHistoryPayload
@@ -89,9 +92,9 @@ from .schemas.fuse import FuseMountPayload, FuseStatusData
 from .utils.sentry import sentry_manager
 from .utils.url import UrlUtils
 
-from app.log import logger
-from app.core.cache import cached, TTLCache
-from app.helper.mediaserver import MediaServerHelper
+from app.sdk.logging import logger
+from app.sdk.cache import cached, TTLCache
+from app.sdk.services import MediaServerHelper
 
 
 @sentry_manager.capture_all_class_exceptions
@@ -102,10 +105,14 @@ class Api:
 
     def __init__(self, client: Optional[P115Client]):
         self._client = client
+        self._cache_owner = uuid4().hex
 
         self.browse_dir_pan_api_cache = TTLCache(
-            maxsize=1024, ttl=120, region="p115strmhelper_api_browse_dir_api"
+            maxsize=1024,
+            ttl=120,
+            region=f"{__package__}:p115strmhelper_api_browse_dir_api:{self._cache_owner}",
         )
+        finalize(self, self.browse_dir_pan_api_cache.clear)
         self.browse_dir_pan_api_last = 0
 
     @staticmethod
@@ -302,11 +309,17 @@ class Api:
         return ApiResponse(code=0, msg="已清空")
 
     @cached(
-        region="p115strmhelper_api_get_user_storage_status", ttl=60 * 60, skip_none=True
+        region=f"{__package__}:p115strmhelper_api_get_user_storage_status",
+        ttl=60 * 60,
+        skip_none=True,
     )
-    def _get_user_storage_status_data(self) -> Optional[Dict[str, Any]]:
+    def _get_user_storage_status_data(
+        self, cache_owner: str
+    ) -> Optional[Dict[str, Any]]:
         """
         获取 115 用户基本信息和空间使用情况（返回可缓存字典）
+
+        :param cache_owner (str): 当前 API 对象的缓存标识，宿主缓存键不包含 self
 
         :return Dict: 可缓存的用户存储状态字典
         """
@@ -366,7 +379,7 @@ class Api:
                 }
 
             # 获取空间信息
-            space_info_resp = _temp_client.fs_index_info(payload=0)
+            space_info_resp = _temp_client.fs_index_info(0)
             if space_info_resp.get("state"):
                 data = space_info_resp.get("data", {}).get("space_info", {})
                 storage_details_dict = {
@@ -430,7 +443,7 @@ class Api:
 
         :return UserStorageStatusResponse: 用户存储状态响应
         """
-        data = self._get_user_storage_status_data()
+        data = self._get_user_storage_status_data(self._cache_owner)
         if data is None:
             return UserStorageStatusResponse(
                 success=False,
@@ -1248,17 +1261,19 @@ class Api:
             if not configer.get_config("enabled") or not configer.get_config("cookies"):
                 return ApiResponse(code=1, msg="插件未启用或未配置cookie")
 
-            def _run() -> None:
-                try:
-                    share_strm_cleaner.run_full_cleanup()
-                except Exception as ex:
-                    logger.error(
-                        f"【分享STRM清理】后台扫描失败: {ex}",
-                        exc_info=True,
-                    )
+            with servicer.sync_operation():
 
-            Thread(target=_run, daemon=True, name="share-strm-cleanup-scan").start()
-            return ApiResponse(msg="分享 STRM 清理扫描已启动")
+                def _run() -> None:
+                    try:
+                        share_strm_cleaner.run_full_cleanup()
+                    except Exception as ex:
+                        logger.error(
+                            f"【分享STRM清理】后台扫描失败: {ex}",
+                            exc_info=True,
+                        )
+
+                servicer.start_background_sync(_run, "share-strm-cleanup-scan")
+                return ApiResponse(msg="分享 STRM 清理扫描已启动")
         except Exception as e:
             return ApiResponse(code=1, msg=str(e))
 
@@ -1331,6 +1346,23 @@ class Api:
         """
         idpathcacher.clear()
         return ApiResponse(msg="文件路径ID缓存已清理")
+
+    @staticmethod
+    def clear_p115client_cache_api() -> ApiResponse:
+        """
+        清理 P115Client 共享的账号及分享目录节点缓存
+
+        :return ApiResponse: 缓存清理结果
+        """
+        try:
+            # 原地清空，确保运行中任务持有的目录缓存引用同步失效
+            for cache in tuple(ID_TO_DIRNODE_CACHE.values()):
+                cache.clear()
+            logger.info("【P115Client】目录节点缓存已清理")
+            return ApiResponse(msg="P115Client 缓存已清理")
+        except Exception as e:
+            logger.error(f"【P115Client】缓存清理失败: {e}", exc_info=True)
+            return ApiResponse(code=1, msg=f"P115Client 缓存清理失败: {e}")
 
     @staticmethod
     def clear_increment_skip_cache_api() -> ApiResponse:
@@ -1685,6 +1717,76 @@ class Api:
             ),
         )
 
+    @staticmethod
+    def transfer_postprocess_list_api(
+        state: str = Query(
+            "unfinished",
+            pattern=r"^(unfinished|all|pending|superseded|done)$",
+            description="后处理状态筛选",
+        ),
+        page: int = Query(1, ge=1, description="页码"),
+        page_size: int = Query(20, ge=1, le=100, description="每页记录数"),
+    ) -> ApiResponse:
+        """
+        分页列出当前实例的整理后处理事件
+        """
+        with servicer.sync_operation():
+            return ApiResponse(
+                data=TransferPostprocessStore().list_records(state, page, page_size)
+            )
+
+    @staticmethod
+    def transfer_postprocess_status_api(
+        key: str = Query(..., pattern=r"^[0-9a-f]{64}$", description="后处理事件键"),
+    ) -> ApiResponse:
+        """
+        查看当前实例的后处理状态及固定目标
+        """
+        with servicer.sync_operation():
+            record = TransferPostprocessStore().load(key)
+            if record is None:
+                return ApiResponse(code=-1, msg="后处理事件不存在")
+            plan = record["plan"]
+            return ApiResponse(
+                data={
+                    "key": key,
+                    "state": record["state"],
+                    "cloud_path": plan["identity"]["path"],
+                    "local_path": plan["operations"][0]["path"],
+                    "size": plan["identity"].get("size"),
+                    "reason": plan.get("superseded_reason"),
+                }
+            )
+
+    @staticmethod
+    def transfer_postprocess_retry_api(
+        payload: TransferPostprocessRetryPayload,
+    ) -> ApiResponse:
+        """
+        核验并重试当前实例的大小误判记录或未完成计划
+        """
+        try:
+            with servicer.sync_operation():
+                if not servicer.client:
+                    return ApiResponse(code=-1, msg="115客户端未初始化")
+                state = TransferStrmHelper().retry_postprocess(
+                    key=payload.key,
+                    client=servicer.client,
+                    mediainfodownloader=servicer.mediainfodownloader,
+                )
+            return ApiResponse(
+                code=0 if state == "done" else -1,
+                msg="后处理完成" if state == "done" else "事件已过期，未继续执行",
+                data={"key": payload.key, "state": state},
+            )
+        except ValueError as error:
+            return ApiResponse(code=-1, msg=str(error))
+        except Exception as error:
+            logger.error(
+                "【监控整理STRM生成】重试后处理失败: %s", payload.key, exc_info=True
+            )
+            return ApiResponse(code=-1, msg=f"后处理失败，可稍后重试: {error}")
+
     def api_strm_sync_creata(self, payload: StrmApiPayloadData) -> ApiResponse:
         """
         API 请求生成 STRM
@@ -1781,7 +1883,12 @@ class Api:
         FUSE 卸载
         """
         try:
-            servicer.stop_fuse()
+            if not servicer.stop_fuse():
+                return ApiResponse(
+                    code=-1,
+                    msg="FUSE 工作线程尚未退出，请稍后重试卸载",
+                    data=None,
+                )
             return ApiResponse(code=0, msg="FUSE 文件系统已卸载", data=None)
         except Exception as e:
             logger.error(f"【FUSE】卸载失败: {e}", exc_info=True)

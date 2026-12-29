@@ -11,13 +11,13 @@ from oss2.exceptions import ServerError
 from oss2.models import PartInfo
 from oss2.utils import b64encode_as_string, SizedFileAdapter
 from p115center import P115Center, UploadInfo
-from p115client import P115Client, check_response
+from p115client import check_response
 from p115client.const import _CACHE_DIR
 
-from app.core.config import global_vars
-from app.log import logger
+from app.sdk.config import global_vars
+from app.sdk.logging import logger
 from app.modules.filemanager.storages import transfer_process
-from app.schemas import FileItem, NotificationType
+from app.schemas import FileItem, MessageType
 
 from ..core.config import configer
 from ..core.i18n import i18n
@@ -29,19 +29,64 @@ class P115DiskCore:
     模拟 P115Disk 插件接口
     """
 
-    def __init__(self, client: P115Client):
-        try:
-            from app.plugins.p115disk.p115_api import P115Api  # noqa: F401
+    def __init__(self, p115_api: Any) -> None:
+        """
+        复用本次存储操作所属的 API、缓存、锁与限流器
 
-            P115_API_AVAILABLE = True
-        except (ImportError, ModuleNotFoundError):
-            P115_API_AVAILABLE = False
-            P115Api = Any
-
-        if P115_API_AVAILABLE:
-            self._p115_api = P115Api(client=client, disk_name="115网盘Plus")
-
+        :param p115_api (Any): 补丁收到的实际 P115Api 实例
+        """
+        self._p115_api = p115_api
         self.p115_center = P115Center(configer.get_config("machine_id"))
+
+    @staticmethod
+    def _secupload_recheck_interval() -> int:
+        """
+        获取分片上传期间复判秒传的间隔
+
+        :return int: 间隔秒数，0 表示关闭复判
+        """
+        if not configer.get_config("upload_module_recheck_secupload"):
+            return 0
+        interval = int(
+            configer.get_config("upload_module_recheck_secupload_interval") or 0
+        )
+        if interval <= 0:
+            interval = 5 * 60
+        return max(interval, 60)
+
+    def _recheck_secupload(
+        self,
+        target_name: str,
+        file_size: int,
+        file_sha1: str,
+        target_pid: Any,
+        read_range_hash: Any,
+    ) -> bool:
+        """
+        分片上传期间复判一次秒传
+
+        :param target_name (str): 目标文件名
+        :param file_size (int): 文件大小
+        :param file_sha1 (str): 文件 SHA1
+        :param target_pid (Any): 目标目录 ID
+        :param read_range_hash (Any): 区间哈希计算函数
+
+        :return bool: 命中秒传返回 True
+        """
+        try:
+            resp = self._p115_api.client.upload_file_init(
+                filename=target_name,
+                filesize=file_size,
+                filesha1=file_sha1,
+                pid=target_pid,
+                read_range_bytes_or_hash=read_range_hash,
+            )
+        except Exception as e:
+            logger.warn(f"【P115Disk】{target_name} 分片上传期间复判秒传失败: {e}")
+            return False
+        if not isinstance(resp, dict) or not resp.get("state"):
+            return False
+        return bool(resp.get("reuse"))
 
     def upload(
         self,
@@ -58,6 +103,7 @@ class P115DiskCore:
 
         :return: 上传成功返回文件项，失败返回None
         """
+        notifier = upload_notifier.capture()
 
         def read_range_hash(range_str: str) -> str:
             """
@@ -118,7 +164,7 @@ class P115DiskCore:
             """
             if configer.notify and configer.upload_module_notify:
                 post_message(
-                    mtype=NotificationType.Plugin,
+                    mtype=MessageType.Plugin,
                     title=i18n.translate("upload_module_title"),
                     text=f"\n{i18n.translate('upload_wait_text', name=target_name)}\n",
                 )
@@ -147,7 +193,7 @@ class P115DiskCore:
             if not configer.notify or not configer.upload_open_result_notify:
                 return
 
-            upload_notifier.add(
+            notifier.add(
                 success=success,
                 target_name=target_name,
                 file_size=file_size,
@@ -171,7 +217,11 @@ class P115DiskCore:
 
         # 计算文件特征值
         file_size = local_path.stat().st_size
-        file_sha1 = self._p115_api._calc_sha1(local_path)
+        try:
+            file_sha1 = self._p115_api._calc_sha1(local_path)
+        except InterruptedError:
+            logger.info(f"【P115Disk】{local_path} 上传已取消！")
+            return None
 
         # 清理缓存
         cache_id = self._p115_api._id_cache.get_id_by_dir(target_path.as_posix())
@@ -182,6 +232,32 @@ class P115DiskCore:
         # 初始化进度条
         logger.info(f"【P115Disk】开始上传: {local_path} -> {target_path}")
         progress_callback = transfer_process(local_path.as_posix())
+
+        def finish_by_secupload(elapsed_time: float) -> Optional[FileItem]:
+            """
+            按秒传成功收尾
+
+            :param elapsed_time (float): 本次上传耗时（秒）
+
+            :return FileItem: 网盘文件项
+            """
+            progress_callback(100)
+            send_upload_info(
+                file_sha1,
+                "",
+                True,
+                "",
+                str(file_size),
+                target_name,
+                int(elapsed_time),
+            )
+            send_upload_result_notify(
+                success=True,
+                target_name=target_name,
+                file_size=file_size,
+                elapsed_time=elapsed_time,
+            )
+            return self._p115_api.get_item(target_path)
 
         try:
             wait_start_time = perf_counter()
@@ -243,25 +319,7 @@ class P115DiskCore:
                 # 检查是否秒传成功
                 if init_resp.get("reuse"):
                     logger.info(f"【P115Disk】{target_name} 秒传成功")
-                    progress_callback(100)
-                    end_time = perf_counter()
-                    elapsed_time = end_time - start_time
-                    send_upload_info(
-                        file_sha1,
-                        "",
-                        True,
-                        "",
-                        str(file_size),
-                        target_name,
-                        int(elapsed_time),
-                    )
-                    send_upload_result_notify(
-                        success=True,
-                        target_name=target_name,
-                        file_size=file_size,
-                        elapsed_time=elapsed_time,
-                    )
-                    return self._p115_api.get_item(target_path)
+                    return finish_by_secupload(perf_counter() - start_time)
 
                 # 判断是等待秒传还是直接上传
                 upload_module_skip_upload_wait_size = int(
@@ -401,6 +459,8 @@ class P115DiskCore:
                 object_name, params={"encoding-type": "url", "sequential": ""}
             ).upload_id
             parts = []
+            recheck_interval = self._secupload_recheck_interval()
+            last_recheck = perf_counter()
 
             # 逐个上传分片并更新进度
             with open(local_path, "rb") as fileobj:
@@ -499,6 +559,31 @@ class P115DiskCore:
                     progress = (offset * 100) / file_size
                     progress_callback(progress)
                     logger.debug(f"【P115Disk】上传进度: {progress:.1f}%")
+
+                    if (
+                        recheck_interval > 0
+                        and perf_counter() - last_recheck >= recheck_interval
+                    ):
+                        last_recheck = perf_counter()
+                        if self._recheck_secupload(
+                            target_name,
+                            file_size,
+                            file_sha1,
+                            target_pid,
+                            read_range_hash,
+                        ):
+                            logger.info(
+                                f"【P115Disk】{target_name} 分片上传期间命中秒传，"
+                                f"中止剩余分片"
+                            )
+                            try:
+                                bucket.abort_multipart_upload(object_name, upload_id)
+                            except Exception as e:
+                                logger.warn(
+                                    f"【P115Disk】{target_name} 中止分片上传失败，"
+                                    f"遗留分片交由 OSS 过期清理: {e}"
+                                )
+                            return finish_by_secupload(perf_counter() - start_time)
 
             # 完成上传
             progress_callback(100)

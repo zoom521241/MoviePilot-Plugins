@@ -1,4 +1,7 @@
 # p115client 自 0.0.9.7.2 起不再依赖 concurrenttools 的 map 系列，放宽版本约束，
 # 以适配上游 P115Disk 3.0.3 / P115StrmHelper 3.0.2（两者都要求 p115client==0.0.9.7.2）。
 p115client>=0.0.9.6.5.1
+# 锁定 concurrenttools 0.2.2：0.2.3 移除了 run_as_thread，
+# p115client 0.0.9.7.8.3 仍 import run_as_thread，装 0.2.3 会导致 115 客户端不可用。
+python-concurrenttools==0.2.2
 playwright-stealth==2.0.2

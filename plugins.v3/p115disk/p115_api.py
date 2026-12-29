@@ -1,3 +1,4 @@
+import os
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from threading import RLock
@@ -15,7 +16,7 @@ from p115client.const import _CACHE_DIR
 from p115client.exception import P115NotADirectoryError
 from p115client.tool.attr import normalize_attr, get_id_to_path, get_attr
 from p115client.tool.fs_files import fs_files_iter
-from p115client.tool.iterdir import iter_files_with_path_skim
+from p115client.tool.iterdir import iter_files_skim
 
 from app.chain.storage import StorageChain
 from app.modules.filemanager.storages import transfer_process
@@ -26,6 +27,14 @@ from app.sdk.logging import logger
 
 from .cache import IdPathCache, ItemIdCache
 from .tools import RateLimiter, get_ios_ua_app
+
+
+# 本平台的 st_ctime 是否随内容修改而变化。
+# POSIX 上 ctime 是 inode 状态变更时间，原地覆盖必然推进，可作为内容变更信号；
+# Windows 上 st_ctime 是创建时间，覆盖文件不会改变它，据其判断会得出「未变化」
+# 的错误结论，因此在那里不纳入 SHA1 缓存键。
+CTIME_TRACKS_CONTENT_CHANGE = os.name != "nt"
+SHA1_CACHE_ENABLED = os.name != "nt"
 
 
 def _build_download_path(fileitem: FileItem, base_path: Path) -> Optional[Path]:
@@ -66,7 +75,6 @@ class P115Api:
         self._copy_call_counter = 0
         self._move_call_counter = 0
         self._delete_call_counter = 0
-        self._get_pid_by_path_call_counter = 0
 
         self._get_item_rate_limiter = RateLimiter(
             max_calls=2, time_window=2.0, name="get_item"
@@ -87,6 +95,11 @@ class P115Api:
         self._get_item_fail_records: Dict[str, Dict[str, float]] = {}
         self._get_item_blacklist: Dict[str, float] = {}
 
+        # 整文件 SHA1 缓存：POSIX 使用文件状态键，Windows 为保证正确性关闭缓存
+        self._sha1_cache: Dict[str, str] = {}
+        self._sha1_cache_max = 64
+        self._sha1_lock = RLock()
+
     def get_pid_by_path(self, path: Path) -> int:
         """
         通过文件夹路径获取文件夹 ID
@@ -95,45 +108,64 @@ class P115Api:
 
         :return int: 目录 ID
         """
+        path_str = path.as_posix()
         try:
-            if path.as_posix() == "/":
+            if path_str == "/":
                 return 0
-            pid = self._id_cache.get_id_by_dir(directory=path.as_posix())
-            if pid and int(pid) > 0:
-                return int(pid)
+            pid = self._id_cache.get_id_by_dir(directory=path_str)
+            if pid:
+                return pid
             self._get_pid_by_path_rate_limiter.acquire()
-            self._get_pid_by_path_call_counter = (
-                self._get_pid_by_path_call_counter + 1
-            ) % 2
-            if self._get_pid_by_path_call_counter == 0:
-                resp = self.client.fs_dir_getid(
-                    path.as_posix(), **get_ios_ua_app(app=False)
-                )
-            else:
-                resp = self.client.fs_dir_getid_app(path.as_posix(), **get_ios_ua_app())
-            check_response(resp)
-            pid = int(resp.get("id", -1))
+            resp: Optional[Dict] = None
+            pid: Optional[int] = None
+            api_errors: List[str] = []
+            # app 接口优先，web 接口偶发 405，仅作为回退
+            for label, getter in (
+                (
+                    "app",
+                    lambda: self.client.fs_dir_getid_app(path_str, **get_ios_ua_app()),
+                ),
+                (
+                    "web",
+                    lambda: self.client.fs_dir_getid(
+                        path_str, **get_ios_ua_app(app=False)
+                    ),
+                ),
+            ):
+                try:
+                    current = getter()
+                    check_response(current)
+                    try:
+                        current_pid = int(current.get("id", -1))
+                    except (TypeError, ValueError):
+                        current_pid = -1
+                    if current_pid < 0:
+                        raise OSError("响应缺少有效目录ID")
+                    resp = current
+                    pid = current_pid
+                    break
+                except Exception as api_error:
+                    api_errors.append(f"{label}: {api_error}")
+            if resp is None:
+                raise OSError("; ".join(api_errors) or "获取文件夹ID失败")
+            if pid is None:
+                raise OSError("获取文件夹ID失败：响应缺少目录ID")
             if pid == 0:
-                resp = self.client.fs_makedirs_app(
-                    path.as_posix(), pid=0, **get_ios_ua_app()
-                )
+                resp = self.client.fs_makedirs_app(path_str, pid=0, **get_ios_ua_app())
                 check_response(resp)
                 pid = int(resp["cid"])
-            # 只有显式请求根目录时才允许 ID 0，失败响应不得变成根目录写入。
+                self._id_cache.add_cache(id=pid, directory=path_str)
+                return pid
             if pid > 0:
-                self._id_cache.add_cache(id=pid, directory=path.as_posix())
+                # 命中后写入路径缓存，避免后续 list 重复请求 115 接口
+                self._id_cache.add_cache(id=pid, directory=path_str)
                 return pid
             return -1
         except Exception as e:
             logger.warn(f"【P115Disk】获取文件夹ID失败: {str(e)}")
-            try:
-                file_item = self.get_item_strict(path)
-                if file_item and file_item.type == "dir":
-                    pid = int(file_item.fileid)
-                    if pid > 0:
-                        return pid
-            except Exception as lookup_error:
-                logger.warn(f"【P115Disk】无法确认目标目录: {path} - {lookup_error}")
+            file_item = self.get_item(path)
+            if file_item:
+                return int(file_item.fileid)
             return -1
 
     def iter_files(self, fileitem: FileItem) -> Optional[List[FileItem]]:
@@ -160,9 +192,10 @@ class P115Api:
 
         items = []
         try:
-            for item in iter_files_with_path_skim(
+            for item in iter_files_skim(
                 client=self.client,
                 cid=file_id,
+                with_path=True,
                 with_ancestors=False,
                 **get_ios_ua_app(),
             ):
@@ -325,18 +358,31 @@ class P115Api:
             new_path = Path(fileitem.path) / name
             parent_id = self.get_pid_by_path(Path(fileitem.path))
             if parent_id == -1:
+                logger.error(
+                    "【P115Disk】创建目录失败：父目录不存在，目标=%r", str(new_path)
+                )
                 return None
             payload = {
                 "cname": name,
                 "pid": parent_id,
             }
+            logger.info(
+                "【P115Disk】开始创建目录：存储=%s，路径=%r，父目录ID=%s",
+                self._disk_name,
+                str(new_path),
+                parent_id,
+            )
             resp = self.client.fs_mkdir(payload, **get_ios_ua_app(app=False))
             check_response(resp)
-            logger.info(f"【P115Disk】创建目录: {resp}")
-            data = int(resp.get("cid", resp.get("file_id", 0)))
-            if data <= 0:
-                logger.error(f"【P115Disk】创建目录失败: {resp}")
+            data = resp.get("cid", resp.get("file_id", None))
+            if not data:
+                logger.error(
+                    "【P115Disk】创建目录失败：响应缺少目录ID，路径=%r", str(new_path)
+                )
                 return None
+            logger.info(
+                "【P115Disk】创建目录成功：路径=%r，目录ID=%s", str(new_path), data
+            )
             self._id_cache.add_cache(id=data, directory=new_path.as_posix())
             modify_time = int(time())
             self._id_item_cache.add_cache(
@@ -361,7 +407,12 @@ class P115Api:
                 pickcode=self.client.to_pickcode(data),
             )
         except Exception as e:
-            logger.error(f"【P115Disk】创建目录失败: {str(e)}")
+            logger.error(
+                "【P115Disk】创建目录失败：父目录=%r，名称=%r，错误类型=%s",
+                fileitem.path,
+                name,
+                type(e).__name__,
+            )
             return None
 
     def get_folder(self, path: Path) -> Optional[FileItem]:
@@ -384,6 +435,11 @@ class P115Api:
             return None
         if folder:
             if folder.type == "dir":
+                logger.debug(
+                    "【P115Disk】复用已有目录：路径=%r，目录ID=%s",
+                    str(path),
+                    folder.fileid,
+                )
                 return folder
             logger.error(f"【P115Disk】目标路径不是目录: {path}")
             return None
@@ -398,16 +454,21 @@ class P115Api:
             )
 
         try:
+            logger.info(
+                "【P115Disk】开始创建目录：存储=%s，路径=%r（含缺失的父目录）",
+                self._disk_name,
+                str(path),
+            )
             resp = self.client.fs_makedirs_app(
                 path.as_posix(), pid=0, **get_ios_ua_app()
             )
             check_response(resp)
-            logger.info(f"【P115Disk】创建目录: {resp}")
-            folder_id = int(resp["cid"])
-            if folder_id <= 0:
-                logger.error(f"【P115Disk】创建目录返回无效 ID: {path}")
-                return None
-            self._id_cache.add_cache(id=folder_id, directory=path.as_posix())
+            logger.info(
+                "【P115Disk】创建目录成功：路径=%r，目录ID=%s",
+                str(path),
+                resp["cid"],
+            )
+            self._id_cache.add_cache(id=int(resp["cid"]), directory=path.as_posix())
             modify_time = int(time())
             self._id_item_cache.add_cache(
                 id=resp["cid"],
@@ -431,7 +492,11 @@ class P115Api:
                 pickcode=self.client.to_pickcode(resp["cid"]),
             )
         except Exception as e:
-            logger.error(f"【P115Disk】{path} 目录创建出现未知错误：{e}")
+            logger.error(
+                "【P115Disk】创建目录失败：路径=%r，错误类型=%s",
+                str(path),
+                type(e).__name__,
+            )
             return None
 
     def get_item(self, path: Path) -> Optional[FileItem]:
@@ -446,15 +511,15 @@ class P115Api:
         path_str = path.as_posix()
         now = monotonic()
 
-        cached_item = self._get_cached_item(path)
-        if cached_item:
-            return cached_item
-
         if path_str in self._get_item_blacklist:
             if now < self._get_item_blacklist[path_str]:
                 return None
             else:
                 del self._get_item_blacklist[path_str]
+
+        cached_item = self._get_cached_item(path)
+        if cached_item:
+            return cached_item
 
         self._get_item_rate_limiter.acquire()
 
@@ -481,11 +546,13 @@ class P115Api:
         :raises StorageQueryError: 网络、限流或接口异常导致无法确认文件状态
         """
         try:
+            cached_item = self._get_cached_item(path)
+            if cached_item:
+                return cached_item
+
             self._get_item_rate_limiter.acquire()
-            # V3 用此接口判定真实存在性，不能以移动前后的乐观缓存作依据。
-            return self._query_item(path, refresh=True)
+            return self._query_item(path)
         except (FileNotFoundError, NotADirectoryError):
-            self._id_cache.remove(directory=path.as_posix())
             return None
         except Exception as e:
             try:
@@ -518,7 +585,6 @@ class P115Api:
 
         path_str = path.as_posix()
         self._get_item_fail_records.pop(path_str, None)
-        self._get_item_blacklist.pop(path_str, None)
         self._id_cache.add_cache(id=int(file_item.fileid), directory=path_str)
         self._id_item_cache.add_cache(
             id=int(file_item.fileid),
@@ -554,7 +620,6 @@ class P115Api:
             return None
 
         self._get_item_fail_records.pop(path_str, None)
-        self._get_item_blacklist.pop(path_str, None)
         logger.debug(f"【P115Disk】缓存获取: {item}")
         item_path = Path(item["path"])
         if item["is_dir"]:
@@ -582,7 +647,7 @@ class P115Api:
             pickcode=item["pickcode"],
         )
 
-    def _query_item(self, path: Path, *, refresh: bool = False) -> FileItem:
+    def _query_item(self, path: Path) -> FileItem:
         """
         查询远端文件项并更新正缓存
 
@@ -595,10 +660,7 @@ class P115Api:
         path_str = path.as_posix()
         try:
             file_id = get_id_to_path(
-                client=self.client,
-                path=path_str,
-                refresh=refresh,
-                **get_ios_ua_app(app=False),
+                client=self.client, path=path_str, **get_ios_ua_app(app=False)
             )
         except KeyError:
             file_id = get_id_to_path(
@@ -613,7 +675,6 @@ class P115Api:
 
         logger.debug(f"【P115Disk】文件信息: {file_item}")
         self._get_item_fail_records.pop(path_str, None)
-        self._get_item_blacklist.pop(path_str, None)
         self._id_cache.add_cache(id=file_item["id"], directory=path_str)
         self._id_item_cache.add_cache(
             id=file_item["id"],
@@ -750,13 +811,6 @@ class P115Api:
                 )
             check_response(resp)
 
-            for changed_path in (
-                Path(fileitem.path).as_posix(),
-                (Path(fileitem.path).parent / name).as_posix(),
-            ):
-                self._get_item_blacklist.pop(changed_path, None)
-                self._get_item_fail_records.pop(changed_path, None)
-
             if fileitem.type == "dir":
                 self._id_cache.clear()
                 self._id_item_cache.clear()
@@ -826,9 +880,14 @@ class P115Api:
         progress_callback = transfer_process(Path(fileitem.path).as_posix())
 
         try:
-            with stream(
-                "GET", download_url, headers={"user-agent": settings.USER_AGENT}
-            ) as r:
+            headers = {"user-agent": settings.USER_AGENT}
+            headers.update(
+                {
+                    key.lower(): value
+                    for key, value in (download_info.get("headers") or {}).items()
+                }
+            )
+            with stream("GET", download_url, headers=headers) as r:
                 r.raise_for_status()
                 downloaded_size = 0
 
@@ -871,20 +930,156 @@ class P115Api:
 
         :param filepath (Path): 文件路径
         :param size (int): 前多少字节，为 None 则计算整个文件
+
+        :raises InterruptedError: 传输被取消
         """
         sha1 = hashes.Hash(hashes.SHA1())
-        with open(filepath, "rb") as f:
-            if size:
-                chunk = f.read(size)
+        if size:
+            with open(filepath, "rb") as f:
                 if global_vars.is_transfer_stopped(filepath.as_posix()):
                     raise InterruptedError
+                chunk = f.read(size)
+            sha1.update(chunk)
+            return sha1.finalize().hex()
+
+        # 大分块读取：8KB → 8MB，并降低取消检查频率（每块查一次约 200k 次函数调用）
+        chunk_size = 8 * 1024 * 1024
+        path_str = filepath.as_posix()
+        with open(filepath, "rb") as f:
+            P115Api._hint_sequential_read(f)
+            while chunk := f.read(chunk_size):
+                if global_vars.is_transfer_stopped(path_str):
+                    raise InterruptedError
                 sha1.update(chunk)
-            else:
-                while chunk := f.read(8192):
-                    if global_vars.is_transfer_stopped(filepath.as_posix()):
-                        raise InterruptedError
-                    sha1.update(chunk)
         return sha1.finalize().hex()
+
+    @staticmethod
+    def _hint_sequential_read(fileobj) -> None:
+        """
+        向内核声明顺序读，触发预读以减少大文件哈希的随机停顿
+
+        :param fileobj: 已打开的文件对象
+        """
+        fadvise = getattr(os, "posix_fadvise", None)
+        if fadvise is None:
+            return
+        try:
+            fadvise(fileobj.fileno(), 0, 0, os.POSIX_FADV_SEQUENTIAL)
+        except (OSError, ValueError):
+            pass
+
+    @staticmethod
+    def _sha1_cache_key(filepath: Path, file_stat: os.stat_result) -> str:
+        """
+        构造文件 SHA1 缓存键
+
+        必须能唯一标识「当前文件内容」。仅用秒级 mtime 时，同路径、同字节数、
+        且 mtime 落在同一秒内的替换文件会命中旧哈希，进而把旧文件身份用于
+        115 秒传校验。因此改用：
+
+        - 纳秒级 mtime：常规写入必然变化；
+        - 纳秒级 ctime：原地覆盖并强制保留 mtime（cp -p、utime 还原）时仍会变化。
+          仅在本平台 ctime 随内容变化时纳入（见 CTIME_TRACKS_CONTENT_CHANGE）；
+          Windows 上 st_ctime 是创建时间，覆盖文件不改变它，拿它做失效依据会给出
+          「未变化」的错误结论，因此不纳入；
+        - inode：同秒同大小但被替换成新文件时变化。
+
+        :param filepath (Path): 文件路径
+        :param file_stat (os.stat_result): 文件的 os.stat 结果
+
+        :return str: 缓存键
+        """
+        mtime_ns = getattr(file_stat, "st_mtime_ns", None)
+        if mtime_ns is None:
+            mtime_ns = int(file_stat.st_mtime * 1_000_000_000)
+        inode = getattr(file_stat, "st_ino", 0)
+        if not CTIME_TRACKS_CONTENT_CHANGE:
+            return f"{filepath.as_posix()}:{file_stat.st_size}:{mtime_ns}:{inode}"
+        ctime_ns = getattr(file_stat, "st_ctime_ns", None)
+        if ctime_ns is None:
+            ctime_ns = int(file_stat.st_ctime * 1_000_000_000)
+        return (
+            f"{filepath.as_posix()}:{file_stat.st_size}:{mtime_ns}:{ctime_ns}:{inode}"
+        )
+
+    def _get_cached_sha1(self, filepath: Path) -> Optional[str]:
+        """
+        读取文件 SHA1 缓存（键为路径 + 大小 + 纳秒 mtime + inode）
+
+        读取路径只做查询，不做容量清理：写入路径已保证条目数不超过上限，
+        若在查询前清空会让下一次查询必然 miss，反而使刚写入的哈希失效。
+
+        :param filepath (Path): 文件路径
+
+        :return str: 命中返回 SHA1，未命中返回 None
+        """
+        if not SHA1_CACHE_ENABLED:
+            return None
+        try:
+            file_stat = filepath.stat()
+        except OSError:
+            return None
+        key = self._sha1_cache_key(filepath, file_stat)
+        with self._sha1_lock:
+            return self._sha1_cache.get(key)
+
+    def _store_cached_sha1(
+        self, filepath: Path, value: str, expected_key: Optional[str] = None
+    ) -> None:
+        """
+        写入文件 SHA1 缓存
+
+        :param filepath (Path): 文件路径
+        :param value (str): 计算得到的 SHA1
+        :param expected_key (str): 读取开始前的缓存键。给出时只有当前文件状态
+            仍与该键一致才写入，避免把旧内容的哈希挂到新状态的键上
+        """
+        if not SHA1_CACHE_ENABLED:
+            return
+        try:
+            file_stat = filepath.stat()
+        except OSError:
+            return
+        key = self._sha1_cache_key(filepath, file_stat)
+        if expected_key is not None and key != expected_key:
+            logger.debug(
+                f"【P115Disk】SHA1 读取期间文件状态变化，跳过缓存: {filepath.name}"
+            )
+            return
+        with self._sha1_lock:
+            if len(self._sha1_cache) >= self._sha1_cache_max:
+                self._sha1_cache.clear()
+            self._sha1_cache[key] = value
+
+    def _sha1_with_cache(self, filepath: Path) -> str:
+        """
+        计算文件 SHA1，命中缓存时直接返回
+
+        上传重试、重复上传同一文件（常见于秒传场景）可省去整文件哈希。
+
+        :param filepath (Path): 文件路径
+
+        :return str: 文件 SHA1
+        """
+        cached = self._get_cached_sha1(filepath)
+        if cached:
+            logger.debug(f"【P115Disk】SHA1 命中缓存: {filepath}")
+            return cached
+        # 读取前记录文件状态，读完再比对：读取期间文件被写入或替换时，
+        # 这段内容对应的哈希不能挂到新状态的键上，否则重试会拿到不匹配的值
+        begin_key = None
+        try:
+            begin_key = self._sha1_cache_key(filepath, filepath.stat())
+        except OSError:
+            pass
+        started = monotonic()
+        value = self._calc_sha1(filepath)
+        self._store_cached_sha1(filepath, value, expected_key=begin_key)
+        logger.info(
+            f"【P115Disk】SHA1 计算完成: {filepath.name} "
+            f"耗时 {monotonic() - started:.1f}s"
+        )
+        return value
 
     def _get_oss_token(self) -> Tuple[str, str, str, str, datetime]:
         """
@@ -961,10 +1156,10 @@ class P115Api:
             return None
         target_pid = target_dir_item.fileid
 
-        # 计算文件特征值
+        # 计算文件特征值（命中 SHA1 缓存时跳过整文件哈希）
         file_size = local_path.stat().st_size
         try:
-            file_sha1 = self._calc_sha1(local_path)
+            file_sha1 = self._sha1_with_cache(local_path)
         except InterruptedError:
             logger.info(f"【P115Disk】{local_path} 上传已取消！")
             return None
@@ -1375,25 +1570,9 @@ class P115Api:
                         },
                     )
 
-            for changed_path in (
-                Path(fileitem.path).as_posix(),
-                new_path.as_posix(),
-                (Path(path) / new_name).as_posix(),
-            ):
-                self._get_item_blacklist.pop(changed_path, None)
-                self._get_item_fail_records.pop(changed_path, None)
-
-            # 115 移动保留文件 ID；刚移动后的路径查询可能尚未可见，按已知 ID 重命名。
-            new_item = FileItem(
-                **{
-                    **fileitem.model_dump(),
-                    "fileid": str(fileitem.fileid),
-                    "parent_fileid": str(parent_id),
-                    "path": new_path.as_posix()
-                    + ("/" if fileitem.type == "dir" else ""),
-                    "name": source_name,
-                }
-            )
+            new_item = self.get_item(new_path)
+            if not new_item:
+                return False
             if new_item.name != new_name and not self.rename(new_item, new_name):
                 return False
             return True
@@ -1439,7 +1618,8 @@ class P115Api:
                 available=int(resp["data"]["space_info"]["all_total"]["size"])
                 - int(resp["data"]["space_info"]["all_use"]["size"]),
             )
-        except Exception:
+        except Exception as e:
+            logger.warning("【P115Disk】获取存储使用情况失败：%s", e, exc_info=True)
             return None
 
     def support_transtype(self) -> dict:

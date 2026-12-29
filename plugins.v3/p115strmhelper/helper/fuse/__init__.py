@@ -14,6 +14,7 @@ from stat import S_IFDIR, S_IFREG
 from time import sleep
 from typing import Any
 from uuid import uuid4
+from weakref import finalize
 
 try:
     from mfusepy import FUSE, Operations
@@ -27,8 +28,8 @@ except (ImportError, OSError):
 from orjson import dumps
 from p115client import P115Client
 
-from app.log import logger
-from app.core.cache import TTLCache
+from app.sdk.logging import logger
+from app.sdk.cache import TTLCache
 
 from ...core.cache import IntKeyCacheAdapter
 from ...core.config import configer
@@ -167,15 +168,16 @@ class P115FuseOperations(Operations):
             raise ValueError("client 参数不能为 None，请提供 P115Client 实例或 cookie")
 
         if not isinstance(client, P115Client):
-            client = P115Client(client, check_for_relogin=True)
+            client = P115Client(client)
         self.client = client
         self.uid = uid
         self.gid = gid
         ttl_cache = TTLCache(
             ttl=int(readdir_ttl),
-            region="p115strmhelper_fuse_readdir",
+            region=f"{__package__}:p115strmhelper_fuse_readdir:{uuid4().hex}",
             maxsize=8096000,
         )
+        finalize(self, ttl_cache.clear)
         id_to_readdir_cache = IntKeyCacheAdapter(ttl_cache)
         self.fs = client.get_fs(id_to_readdir=id_to_readdir_cache)  # type: ignore[arg-type]
         self._opened: dict[int, Any] = {}
@@ -258,7 +260,7 @@ class P115FuseOperations(Operations):
         :param flags (int): 打开标志
         :return int: 文件句柄 ID
         """
-        file = self.fs.open(path, mode="rb", **configer.get_ios_ua_app(app=False))
+        file = self.fs.open(path, mode="rb")
         fh = self._get_id()
         self._opened[fh] = file
         return fh
