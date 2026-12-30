@@ -630,7 +630,7 @@ class P115ClientManager:
         if depth > max_depth:
             return []
         if budget is None:
-            budget = [0, self.MAX_SHARE_ITEMS]
+            budget = [0, self.rate_limiter.MAX_SHARE_ITEMS]
 
         files = []
         try:

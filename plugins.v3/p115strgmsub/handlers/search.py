@@ -9,7 +9,7 @@ from app.log import logger
 from app.schemas import MediaInfo
 from app.schemas.types import MediaType
 
-from ..utils import convert_nullbr_to_pansou_format
+from ..utils import convert_nullbr_to_pansou_format, name_rank
 from ..utils.file_matcher import FileMatcher
 
 
@@ -210,7 +210,20 @@ class SearchHandler:
             return []
 
         results = (search_results or {}).get("results", {}) or {}
-        return results.get("115网盘", [])
+        raw_items = results.get("115网盘", []) or []
+        # 同一分享链接可能被多个搜索频道重复收录，进流程前按 URL 去重（保留先出现的）
+        deduped: List[Dict] = []
+        seen_urls = set()
+        for item in raw_items:
+            url = str(item.get("url") or "").strip()
+            if url:
+                if url in seen_urls:
+                    continue
+                seen_urls.add(url)
+            deduped.append(item)
+        if len(deduped) < len(raw_items):
+            logger.info(f"PanSou 结果按分享链接去重：{len(raw_items)} -> {len(deduped)}")
+        return deduped
 
     def _search_nullbr(
         self,
@@ -472,12 +485,65 @@ class SearchHandler:
             results = self._pansou_search(keyword)
             if results:
                 logger.info(f"PanSou 关键词 '{keyword}' 搜索到 {len(results)} 个结果")
-                return results
+                refined = self._refine_pansou_tv_results(results, mediainfo, season)
+                if refined:
+                    return refined
+                logger.info(f"PanSou 关键词 '{keyword}' 的结果经年份/季数预过滤后为空，尝试下一个降级关键词")
             else:
                 logger.info(f"PanSou 关键词 '{keyword}' 无结果，尝试下一个降级关键词")
 
         logger.info(f"PanSou 未找到资源")
         return []
+
+    def _refine_pansou_tv_results(
+        self,
+        results: List[Dict],
+        mediainfo: MediaInfo,
+        season: int,
+    ) -> List[Dict]:
+        """
+        预处理 PanSou 电视剧候选：
+
+        1. 按分享链接 URL 去重（保留先出现的，配合 `_pansou_search` 兜底）；
+        2. 排除年份明显冲突（如 2026 新剧搜出的 2001 年电影合集）或明确标注其他季的候选；
+        3. 按画质偏好分（4K/中文/REMUX/DV/HDR…）降序排列，同分保持原顺序。
+
+        :param results: PanSou 返回的 115 资源列表
+        :param mediainfo: 媒体信息
+        :param season: 季号
+        :return: 过滤并排序后的候选列表
+        """
+        target_year = getattr(mediainfo, "year", None)
+        target_title = getattr(mediainfo, "title", "") or ""
+        candidates: List[Dict] = []
+        seen_urls = set()
+        duplicate_count = 0
+        irrelevant_count = 0
+        for item in results:
+            url = str(item.get("url") or "").strip()
+            if not url:
+                continue
+            if url in seen_urls:
+                duplicate_count += 1
+                continue
+            seen_urls.add(url)
+            title = str(item.get("title") or "")
+            if FileMatcher.years_conflict(target_year, title, target_title=target_title) or \
+                    FileMatcher._contains_other_season(title, season):
+                irrelevant_count += 1
+                logger.info(f"PanSou 候选与订阅年份/季数不符，预过滤：{title[:80]}")
+                continue
+            candidates.append(item)
+        candidates.sort(
+            key=lambda resource: name_rank.preference_score(str(resource.get("title") or "")),
+            reverse=True,
+        )
+        if duplicate_count or irrelevant_count:
+            logger.info(
+                f"PanSou 电视剧候选预处理：原始 {len(results)} -> 保留 {len(candidates)}"
+                f"（重复链接 {duplicate_count}，年份/季数不符 {irrelevant_count}），已按画质偏好排序"
+            )
+        return candidates
 
     def _search_hdhive(
         self,
