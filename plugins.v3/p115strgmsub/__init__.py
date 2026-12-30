@@ -40,7 +40,7 @@ class P115StrgmSub(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
     # 插件版本
-    plugin_version = "1.5.28"
+    plugin_version = "1.5.29"
     # 插件作者
     plugin_author = "zoom521241"
     # 作者主页
@@ -98,6 +98,10 @@ class P115StrgmSub(_PluginBase):
     _rdhub_sub_sync_enabled: bool = False
     # 全局：整理时排除原盘/蓝光镜像
     _exclude_disc_images: bool = True
+    # 插件独立 115 选片规则（默认：4K/1080p 均可、4K 优先，排除 ISO/原盘）
+    _independent_filter_enabled: bool = True
+    _independent_filter_allow_4k: bool = True
+    _independent_filter_allow_1080p: bool = True
 
     _hdhive_enabled: bool = False
     _hdhive_username: str = ""
@@ -855,6 +859,9 @@ class P115StrgmSub(_PluginBase):
             except (TypeError, ValueError):
                 self._rdhub_max_preview = 8
             self._exclude_disc_images = bool(config.get("exclude_disc_images", True))
+            self._independent_filter_enabled = bool(config.get("independent_filter_enabled", True))
+            self._independent_filter_allow_4k = bool(config.get("independent_filter_allow_4k", True))
+            self._independent_filter_allow_1080p = bool(config.get("independent_filter_allow_1080p", True))
             self._rdhub_checkin_enabled = bool(config.get("rdhub_checkin_enabled", False))
             self._rdhub_checkin_time = (config.get("rdhub_checkin_time", self._rdhub_checkin_time) or "08:30").strip()
             self._rdhub_checkin_gamble = bool(config.get("rdhub_checkin_gamble", False))
@@ -1222,6 +1229,9 @@ class P115StrgmSub(_PluginBase):
             get_data_func=self.get_data,
             save_data_func=self.save_data,
             exclude_disc_images=self._exclude_disc_images,
+            independent_filter_enabled=self._independent_filter_enabled,
+            independent_filter_allow_4k=self._independent_filter_allow_4k,
+            independent_filter_allow_1080p=self._independent_filter_allow_1080p,
             systemconfig=getattr(self, "systemconfig", None)
         )
 
@@ -1286,6 +1296,9 @@ class P115StrgmSub(_PluginBase):
             "rdhub_checkin_gamble": self._rdhub_checkin_gamble,
             "rdhub_sub_sync_enabled": self._rdhub_sub_sync_enabled,
             "exclude_disc_images": self._exclude_disc_images,
+            "independent_filter_enabled": self._independent_filter_enabled,
+            "independent_filter_allow_4k": self._independent_filter_allow_4k,
+            "independent_filter_allow_1080p": self._independent_filter_allow_1080p,
             # 其他配置
             "search_source_order": self._search_source_order,
             "subscribe_filter_mode": self._subscribe_filter_mode,

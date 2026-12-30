@@ -16,7 +16,7 @@ from app.schemas import MediaInfo
 from app.schemas.types import MediaType, NotificationType
 from app.utils.string import StringUtils
 
-from ..utils import FileMatcher, SubscribeFilter, name_rank, mp_filter
+from ..utils import FileMatcher, Independent115Filter, SubscribeFilter, name_rank, mp_filter
 from .search import SearchHandler
 from .subscribe import SubscribeHandler
 
@@ -65,6 +65,9 @@ class SyncHandler:
         get_data_func: Callable = None,
         save_data_func: Callable = None,
         exclude_disc_images: bool = True,
+        independent_filter_enabled: bool = True,
+        independent_filter_allow_4k: bool = True,
+        independent_filter_allow_1080p: bool = True,
         systemconfig: Any = None
     ):
         """
@@ -84,6 +87,9 @@ class SyncHandler:
         :param get_data_func: 获取数据的函数
         :param save_data_func: 保存数据的函数
         :param exclude_disc_images: 是否在整理时排除原盘/蓝光镜像
+        :param independent_filter_enabled: 是否启用插件独立 115 选片规则（不依赖 MP 过滤规则组）
+        :param independent_filter_allow_4k: 独立规则是否允许 4K（2160p）
+        :param independent_filter_allow_1080p: 独立规则是否允许 1080p
         :param systemconfig: 插件基类的系统配置对象（读取过滤规则组用）
         """
         self._p115_manager = p115_manager
@@ -100,7 +106,37 @@ class SyncHandler:
         self._get_data = get_data_func
         self._save_data = save_data_func
         self._exclude_disc_images = exclude_disc_images
+        self._independent_filter_enabled = independent_filter_enabled
+        self._independent_filter_allow_4k = independent_filter_allow_4k
+        self._independent_filter_allow_1080p = independent_filter_allow_1080p
         self._system_config = systemconfig
+
+    def _build_subscribe_filter(self, subscribe, is_best_version: bool, mediainfo):
+        """
+        创建选片过滤器：默认使用插件独立的 115 选片规则；关闭后回到跟随 MoviePilot 规则组。
+        """
+        if self._independent_filter_enabled:
+            return Independent115Filter(
+                allow_4k=self._independent_filter_allow_4k,
+                allow_1080p=self._independent_filter_allow_1080p,
+            )
+        return SubscribeFilter(
+            quality=subscribe.quality,
+            resolution=subscribe.resolution,
+            effect=subscribe.effect,
+            strict=not is_best_version,
+            mediainfo=mediainfo,
+            mp_params=mp_filter.build_filter_params(subscribe),
+            rule_groups=mp_filter.resolve_rule_groups(subscribe, is_best_version, self._system_config),
+        )
+
+    def _describe_subscribe_filter(self, subscribe_filter, subscribe, is_best_version: bool) -> str:
+        """
+        生成选片口径的日志文案。
+        """
+        if getattr(subscribe_filter, "independent", False):
+            return subscribe_filter.describe()
+        return mp_filter.describe(subscribe, is_best_version, self._system_config)
 
     def _drop_disc_images(self, share_files: List[Dict]) -> List[Dict]:
         """
@@ -255,22 +291,17 @@ class SyncHandler:
             logger.info(f"找到 {len(p115_results)} 个 115 网盘资源")
 
             # 创建订阅过滤条件
-            subscribe_filter = SubscribeFilter(
-                quality=subscribe.quality,
-                resolution=subscribe.resolution,
-                effect=subscribe.effect,
-                strict=not is_best_version,
-                mediainfo=mediainfo,
-                mp_params=mp_filter.build_filter_params(subscribe),
-                rule_groups=mp_filter.resolve_rule_groups(subscribe, is_best_version, self._system_config),
-            )
+            subscribe_filter = self._build_subscribe_filter(subscribe, is_best_version, mediainfo)
             if subscribe_filter.has_filters():
                 mode_text = "洗版模式" if is_best_version else "订阅模式"
                 logger.info(
                     f"{mediainfo.title} 过滤口径："
-                    + mp_filter.describe(subscribe, is_best_version, self._system_config)
+                    + self._describe_subscribe_filter(subscribe_filter, subscribe, is_best_version)
                 )
-                logger.info(f"电影 {subscribe.name} 过滤条件({mode_text}) - 质量: {subscribe.quality}, 分辨率: {subscribe.resolution}, 特效: {subscribe.effect}")
+                if getattr(subscribe_filter, "independent", False):
+                    logger.info(f"电影 {subscribe.name} 过滤条件({mode_text}) - 使用插件独立 115 选片规则")
+                else:
+                    logger.info(f"电影 {subscribe.name} 过滤条件({mode_text}) - 质量: {subscribe.quality}, 分辨率: {subscribe.resolution}, 特效: {subscribe.effect}")
 
             # 遍历搜索结果，尝试找到并转存电影
             movie_transferred = False
@@ -660,22 +691,17 @@ class SyncHandler:
             logger.info(f"{mediainfo.title_year} S{season} 待转存剧集：{missing_episodes}")
 
             # 创建订阅过滤条件
-            subscribe_filter = SubscribeFilter(
-                quality=subscribe.quality,
-                resolution=subscribe.resolution,
-                effect=subscribe.effect,
-                strict=not is_best_version,
-                mediainfo=mediainfo,
-                mp_params=mp_filter.build_filter_params(subscribe),
-                rule_groups=mp_filter.resolve_rule_groups(subscribe, is_best_version, self._system_config),
-            )
+            subscribe_filter = self._build_subscribe_filter(subscribe, is_best_version, mediainfo)
             if subscribe_filter.has_filters():
                 mode_text = "洗版模式" if is_best_version else "订阅模式"
                 logger.info(
                     f"{mediainfo.title} 过滤口径："
-                    + mp_filter.describe(subscribe, is_best_version, self._system_config)
+                    + self._describe_subscribe_filter(subscribe_filter, subscribe, is_best_version)
                 )
-                logger.info(f"{mediainfo.title} S{season} 过滤条件({mode_text}) - 质量: {subscribe.quality}, 分辨率: {subscribe.resolution}, 特效: {subscribe.effect}")
+                if getattr(subscribe_filter, "independent", False):
+                    logger.info(f"{mediainfo.title} S{season} 过滤条件({mode_text}) - 使用插件独立 115 选片规则")
+                else:
+                    logger.info(f"{mediainfo.title} S{season} 过滤条件({mode_text}) - 质量: {subscribe.quality}, 分辨率: {subscribe.resolution}, 特效: {subscribe.effect}")
 
             # 成功转存的集数列表
             success_episodes = []

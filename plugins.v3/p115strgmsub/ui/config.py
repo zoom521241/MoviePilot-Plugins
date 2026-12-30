@@ -299,6 +299,27 @@ class UIConfig:
                              'content': [{'component': 'VTextField', 'props': {'model': 'rdhub_max_preview', 'label': '预览上限', 'type': 'number', 'placeholder': '8'}}]}
                         ]
                     },
+                    # 插件独立 115 选片规则
+                    {
+                        'component': 'VRow',
+                        'content': [
+                            {'component': 'VCol', 'props': {'cols': 12, 'md': 4},
+                             'content': [{'component': 'VSwitch', 'props': {'model': 'independent_filter_enabled',
+                                                                           'label': '启用插件独立 115 选片规则'}}]},
+                            {'component': 'VCol', 'props': {'cols': 12, 'md': 2},
+                             'content': [{'component': 'VSwitch', 'props': {'model': 'independent_filter_allow_4k',
+                                                                           'label': '允许 4K（优先）'}}]},
+                            {'component': 'VCol', 'props': {'cols': 12, 'md': 2},
+                             'content': [{'component': 'VSwitch', 'props': {'model': 'independent_filter_allow_1080p',
+                                                                           'label': '允许 1080p（兜底）'}}]},
+                            {'component': 'VCol', 'props': {'cols': 12, 'md': 4},
+                             'content': [{'component': 'VAlert', 'props': {
+                                 'type': 'info', 'variant': 'tonal',
+                                 'text': '独立规则默认：4K 与 1080p 均可、4K 优先（4K 记最高优先级，1080p 次之）；'
+                                         'ISO/BDMV/完整蓝光原盘一律不要（REMUX 保留）；不要求中字；'
+                                         '文件名未标注分辨率或 720p 及以下会被拒绝。关闭后恢复跟随 MoviePilot 的过滤规则组。'}}]}
+                        ]
+                    },
                     # 全局整理口径
                     {
                         'component': 'VRow',
@@ -312,7 +333,7 @@ class UIConfig:
                             'props': {'cols': 12, 'md': 8},
                             'content': [{'component': 'VAlert', 'props': {
                                 'type': 'info', 'variant': 'tonal',
-                                'text': '选片口径完全跟随 MoviePilot：先用订阅自己的「质量/分辨率/特效/包含/排除」做硬过滤，'
+                                'text': '关闭独立规则时：选片口径完全跟随 MoviePilot，先用订阅自己的「质量/分辨率/特效/包含/排除」做硬过滤，'
                                         '再按订阅的过滤规则组（或系统默认规则组，洗版时用洗版规则组）排优先级。'
                                         '「排除原盘」只额外拦 BDMV / BDISO / ISO 这类完整蓝光镜像（REMUX 属于无损重封装的 mkv，保留）。'
                                         '想让 1080p 作为 4K 的兜底，请把订阅里的分辨率留空，由规则组决定优先级。'}}]
@@ -575,6 +596,9 @@ class UIConfig:
             "rdhub_checkin_gamble": False,
             "rdhub_sub_sync_enabled": False,
             "exclude_disc_images": True,
+            "independent_filter_enabled": True,
+            "independent_filter_allow_4k": True,
+            "independent_filter_allow_1080p": True,
             "search_source_order": [],
             "subscribe_filter_mode": "exclude",
             "exclude_subscribes": [],

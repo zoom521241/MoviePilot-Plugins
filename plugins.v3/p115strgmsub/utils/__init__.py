@@ -2,7 +2,7 @@
 工具模块
 包含文件匹配、通用工具等
 """
-from .file_matcher import FileMatcher, SubscribeFilter
+from .file_matcher import FileMatcher, Independent115Filter, SubscribeFilter
 from . import name_rank
 from .tools import (
     download_so_file,
@@ -17,6 +17,7 @@ from .tools import (
 __all__ = [
     "FileMatcher",
     "SubscribeFilter",
+    "Independent115Filter",
     "name_rank",
     "download_so_file",
     "get_hdhive_token_info",

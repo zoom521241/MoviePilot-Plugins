@@ -9,7 +9,7 @@ from app.core.metainfo import MetaInfo
 from app.schemas import MediaInfo
 from app.log import logger
 
-from . import mp_filter
+from . import mp_filter, name_rank
 
 # 从资源标题/文件名里识别年份（仅 19xx / 20xx，避免把 1080p、2160p、H.265 当成有效年份）
 _YEAR_IN_NAME_RE = re.compile(r'(?<!\d)(19\d{2}|20\d{2})(?!\d)')
@@ -140,6 +140,88 @@ class SubscribeFilter:
         if self.effect and not re.search(self.effect, file_name, re.IGNORECASE):
             return False
         return True
+
+
+class Independent115Filter:
+    """
+    插件独立的 115 选片规则（不依赖 MoviePilot 的过滤规则组）。
+
+    默认口径：
+      - 允许 4K（2160p）与 1080p 两档分辨率，4K 优先（4K 记为最高优先级/完美匹配）；
+      - 完整蓝光镜像（ISO / BDMV / 「原盘」描述）一律拒绝（REMUX 不算镜像，保留）；
+      - 720p 及以下、未标注分辨率的文件拒绝；
+      - 不要求中字等其它条件。
+    """
+
+    # 4K 为第一优先级（与 MP 规则组首层对齐，便于洗版毕业判定），1080p 为第二优先级
+    SCORE_4K = 10000
+    SCORE_1080P = 9999
+    PRI_4K = 100
+    PRI_1080P = 99
+
+    independent = True
+
+    def __init__(self, allow_4k: bool = True, allow_1080p: bool = True):
+        """
+        :param allow_4k: 是否接受 4K/2160p
+        :param allow_1080p: 是否接受 1080p
+        """
+        self.allow_4k = bool(allow_4k)
+        self.allow_1080p = bool(allow_1080p)
+        # 最近一次通过的文件对应的规则层级（洗版写回 current_priority 用）
+        self.last_pri_order = None
+
+    def has_filters(self) -> bool:
+        """独立规则始终参与判定"""
+        return True
+
+    def describe(self) -> str:
+        """生成日志/页面可读的规则口径说明"""
+        allowed = []
+        if self.allow_4k:
+            allowed.append("4K")
+        if self.allow_1080p:
+            allowed.append("1080p")
+        allowed_text = " > ".join(allowed) if allowed else "（未允许任何分辨率）"
+        return f"插件独立115规则[允许: {allowed_text}；排除: ISO/BDMV/原盘；未标注分辨率拒绝]"
+
+    def _evaluate(self, file_name: str) -> Tuple[bool, int, str]:
+        """返回 (是否通过, 优先级分数, 说明)"""
+        name = str(file_name or "")
+        if name_rank.is_disc_image(name):
+            return False, 0, "原盘/ISO 镜像"
+        resolution = name_rank.resolution_of(name)
+        if resolution == "4K":
+            if self.allow_4k:
+                return True, self.SCORE_4K, "4K"
+            return False, 0, "未允许 4K"
+        if resolution == "1080p":
+            if self.allow_1080p:
+                return True, self.SCORE_1080P, "1080p"
+            return False, 0, "未允许 1080p"
+        return False, 0, f"分辨率不在规则内（{resolution}）"
+
+    def match(self, file_name: str) -> Tuple[bool, int]:
+        """
+        检查文件名是否符合独立规则
+
+        :param file_name: 文件名
+        :return: (是否通过, 优先级分数) —— 4K 分数高于 1080p
+        """
+        matched, score, reason = self._evaluate(file_name)
+        if matched:
+            self.last_pri_order = self.PRI_4K if score >= self.SCORE_4K else self.PRI_1080P
+            logger.info(f"【115独立规则】{file_name} -> 通过（{reason}，优先级分 {score}）")
+        else:
+            logger.info(f"【115独立规则】{file_name} -> 拒绝（{reason}）")
+        return matched, score
+
+    def is_perfect_match(self, file_name: str) -> bool:
+        """
+        是否已是最优版本（4K 视为完美匹配，1080p 不是）。
+        """
+        matched, score, _ = self._evaluate(file_name)
+        return matched and score >= self.SCORE_4K
 
 
 class FileMatcher:

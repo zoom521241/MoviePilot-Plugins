@@ -96,7 +96,7 @@
     "name": "115网盘订阅追更",
     "description": "结合MoviePilot订阅功能，自动搜索115网盘资源并转存缺失的电影和剧集。",
     "labels": "订阅,115网盘,V3",
-    "version": "1.5.28",
+    "version": "1.5.29",
     "release": true,
     "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png",
     "author": "zoom521241",
@@ -104,6 +104,7 @@
     "system_version": ">=3.0.0",
     "v3": true,
     "history": {
+      "v1.5.29": "新增插件独立 115 选片规则（设置页可开关，默认开启）：允许 4K 与 1080p、4K 优先（4K 为最高优先级、1080p 次之），ISO/BDMV/完整蓝光原盘一律排除（REMUX 保留），不要求中字等其它条件；关闭后恢复跟随 MoviePilot 过滤规则组。",
       "v1.5.28": "修复列分享目录必崩的 AttributeError（P115ClientManager 误用 self.MAX_SHARE_ITEMS，常量实际定义在 RateLimiter 上，改为 self.rate_limiter.MAX_SHARE_ITEMS），恢复 115 转存；PanSou 搜索新增按分享链接去重，电视剧结果按年份/季数预过滤误召回的电影合集并按画质偏好分排序。",
       "v1.5.27": "requirements 锁定 python-concurrenttools==0.2.2，修复 concurrenttools 0.2.3 移除 run_as_thread 导致的「115 客户端暂不可用」问题。",
       "v1.5.26": "新增「同步 MP 电影订阅到 RDhub」：独立开关（默认关），与 RDhub 搜索开关互不影响；提供「立即同步订阅」按钮做一次性差集同步；MP 新增订阅时自动同步过去，取消/完成订阅时自动取消 RDhub 那边；仅同步电影，订阅时 push_now=false / push_mode=new_only（只推订阅之后的新资源）。",
